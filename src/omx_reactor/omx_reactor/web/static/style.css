@@ -1,0 +1,184 @@
+/* style.css — omx_reactor 고유 layout
+ *
+ * 디자인 토큰 + 카드/폼/engaging-analytics 스타일은 components.css (vendored)
+ * 에서 가져온다. 본 파일은 omx_reactor 의 header / main 그리드 / 이벤트 로그
+ * 같은 omx 전용 chrome 만 정의.
+ *
+ * 폐기: V·A 4분면 캔버스 관련 모든 스타일 (canvas / Q1~Q4 라벨 등).
+ *       doby 의 .circumplex SVG 가 본 역할을 대체한다.
+ */
+
+.omx-header {
+  padding: var(--space-4) var(--space-5);
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.omx-header h1 {
+  margin: 0;
+  font-size: var(--fs-md);
+  color: var(--pink-soft);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.status-bar {
+  display: flex;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+.status-bar b { color: var(--text-primary); }
+.status-bar .sep { color: var(--text-muted); }
+
+/* 1x2 명시 grid — 폭 ≥ 768px 면 좌/우, 미만이면 1 col (오른쪽이 아래로). */
+main.omx-main {
+  display: grid !important;
+  grid-template-columns: 1fr 1fr !important;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  max-width: 1600px;
+  margin: 0 auto;
+  align-items: stretch;   /* 두 카드 height 동일 (왼쪽 긴 카드 기준) */
+}
+main.omx-main > section.card { min-width: 0; }   /* grid item overflow 방어 */
+/* vendored components.css 의 .engaging-analytics { grid-column: 1 / -1 } 무효화 —
+   doby modes-grid 의 풀폭 expand 컨벤션이 omx 1x2 layout 와 충돌. */
+main.omx-main > section.engaging-analytics { grid-column: auto !important; }
+
+@media (max-width: 768px) {
+  main.omx-main {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+.omx-right .omx-gazebo-view {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: var(--space-2);
+}
+.omx-right .omx-gazebo-placeholder {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.omx-right .omx-gazebo-view {
+  overflow: hidden;     /* zoom-in 시 img 가 container 밖으로 튀어나가지 X */
+}
+.omx-right .omx-gazebo-view img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  transform-origin: center;
+  transition: transform 0.1s ease-out;
+}
+
+/* zoom slider */
+.omx-right .omx-gazebo-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: var(--fs-xs);
+}
+.omx-right .omx-gazebo-controls input[type=range] {
+  flex: 1 1 auto;
+  accent-color: var(--cyan-accent);
+}
+.omx-right #gazebo-zoom-label {
+  min-width: 40px;
+  text-align: right;
+  color: var(--cyan-accent);
+  font-family: var(--font-mono);
+}
+.omx-right h3 .motion-tag {
+  display: inline-block;
+  margin-left: var(--space-2);
+  padding: 2px 8px;
+  background: var(--bg-quaternary);
+  border: 1px solid var(--cyan-accent);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--cyan-accent);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+/* 오른쪽 카드 stretch 된 height 안에서 motion-events 가 남은 공간 채움 */
+.omx-right {
+  display: flex;
+  flex-direction: column;
+}
+.omx-right .omx-motion-list {
+  flex: 1 1 0;
+  min-height: 0;        /* flex item scroll 위한 필수 — 0 미만이면 카드 늘어남 */
+  max-height: none;
+  overflow-y: auto;     /* 15개 한계 + 넘침 시 우측 스크롤바 */
+}
+
+/* 이벤트 로그 — omx_reactor 고유 */
+.omx-events {
+  grid-column: 1 / -1;
+}
+#events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+}
+#events li {
+  padding: 4px 0;
+  border-bottom: 1px dotted var(--border);
+}
+#events li.motion { color: var(--pink-soft); }
+#events li.rapport { color: var(--text-secondary); }
+
+/* ───── 모션 이벤트 list (omx 고유) ───── */
+.omx-motion-list {
+  list-style: none;
+  margin: var(--space-2, 8px) 0 0 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+.omx-motion-list li.mev {
+  padding: 4px 6px;
+  border-bottom: 1px dashed var(--border);
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+.omx-motion-list li.mev .mev-ts { color: var(--text-muted); min-width: 76px; }
+.omx-motion-list li.mev .mev-id { color: var(--cyan-accent); font-weight: 600; min-width: 88px; }
+.omx-motion-list li.mev .mev-state { color: var(--text-secondary); }
+.omx-motion-list li.muted { padding: 4px 6px; color: var(--text-muted); }
+
+/* Sunglasses overlay — canvas 가 카메라 img 위에 정확히 겹침 */
+.cam-stack {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.cam-stack > #sunglasses-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
