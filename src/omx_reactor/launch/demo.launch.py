@@ -88,7 +88,8 @@ def generate_launch_description():
                    parameters=[{'ema_alpha_base': 0.7, 'conf_min_gate': 0.2}])
 
     reactor = Node(package='omx_reactor', executable='reactor_node',
-                   name='omx_reactor_node', output='screen')
+                   name='omx_reactor_node', output='screen',
+                   parameters=[{'disable_quadrant_motions': True}])
 
     # dashboard MJPEG 입력 토픽: sim 은 /external_cam/image, real 은 /webcam/image_raw
     dashboard = Node(

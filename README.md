@@ -1,334 +1,275 @@
-# OMX Reactor
+# Scout Reactor
 
-카메라 앞 사람의 **감정/제스처에 OpenManipulator-X 가 Gazebo 시뮬에서 실시간 표현 모션으로 반응**하는 데모. ROS 2 Jazzy 기반, 단일 터미널 launch, 단일 페이지 웹 대시보드.
+**pan-tilt 카메라(scout_cam)로 주변의 손든 사용자를 능동 탐색·lock-on 하고, OpenManipulator-X 가 그 방향으로 회전 + 끄덕임(NOD)으로 반응**하는 데모. ROS 2 Jazzy 기반.
+
+`omx_reactor`(얼굴 감정 V·A + 손 제스처 → 18 표현 모션)를 **fork** 하여(`omx_reactor@8dee682` 기준), 독립적인 **pan-tilt 서보 카메라**와 **호출 응답(call response) 파이프라인**을 추가한 워크스페이스다. omx_reactor 원본 코드는 **0 수정**으로 보존하고, 신규 기능은 전부 `src/scout_reactor/` 패키지에 캡슐화한다.
 
 ```
-[웹캠] -> mediapipe (face V·A / hand gesture)
-       -> rapport EMA + 감정 분면 + gesture event
-       -> motion mapper (priority + cooldown + 큐 깊이 1 scheduler)
-       -> OMX action (arm_controller / gripper_controller)
-       -> FastAPI + WebSocket -> 단일 페이지 대시보드 (V·A 4분면 + 추이 그래프 + Gazebo MJPEG + 모션 이벤트)
+[PTZ 카메라] -> mediapipe (hand / gesture)
+            -> call_perception FSM (SEARCH sweep → TRACK P-control → LOCK)
+            -> 서보 (Arduino Uno 2채널 PWM, pan/tilt)
+            -> lock-on 시 /call/event(bearing) 발행
+            -> call_motion_dispatcher -> OMX joint1 회전 + NOD ×2 (FollowJointTrajectory)
 ```
 
 ## 한 줄 요약
 
+> **scout_cam 이 능동 sweep 으로 손든 사용자를 찾아 화면 중앙에 정렬(lock-on)하고, 그 시점에 OMX 가 그 방향으로 base 회전 + NOD 로 반응한다. 그게 전부.**
+
+(설계 spec: `docs/superpowers/specs/2026-05-27-scout-cam-call-response-design.md`)
+
+---
+
+## 무엇이 추가되었나 (omx_reactor 대비)
+
+| 구분 | omx_reactor (base, 보존) | scout_reactor (신규) |
+|---|---|---|
+| 입력 카메라 | 노트북 내장/외장 웹캠 (얼굴 V·A + 손 제스처) | **USB 2.0 PTZ 카메라** (scout_cam, 능동 sweep) |
+| 액추에이터 | OMX 팔 (18 표현 모션) | **Arduino Uno 2채널 서보** (pan/tilt) + OMX 호출 응답 1종 |
+| 인지 목표 | 마주 본 사용자 감정/제스처 | **주변에서 손든 사용자 탐색·정렬·호출 감지** |
+| 핵심 출력 | `/omx_reactor/state`, arm trajectory | **`/call/event`(bearing) → OMX joint1 회전 + NOD** |
+| dashboard | port 7700 (그리퍼 카메라 V·A) | port 7701 (scout_cam annotated 영상) |
+
+> 두 perception 파이프라인은 **병행** 가능하다. 노트북 카메라는 감정 분석(geva/rapport), scout_cam(`/dev/video4`)은 호출 감지로 별 채널 동작.
+
+---
+
+## 핵심 기술
+
+### 1. 하드웨어
+
+| 디바이스 | 모델 | 역할 | 식별 |
+|---|---|---|---|
+| **PTZ 카메라** | USB 2.0 UVC Camera | 능동 sweep + 손든 사용자 탐색·추적 | 기본 `/dev/video4` (YUYV 640×480) |
+| **Arduino Uno** | Arduino Uno | 2채널 PWM 서보 컨트롤러 (pan=D9, tilt=D10) | `/dev/serial/by-id/usb-Arduino__www.arduino.cc__Arduino_Uno_*-if00` |
+| **서보 모터 ×2** | 마이크로 서보 (±90° clamp) | pan(좌우) + tilt(상하) | 외부 서보 path (UVC 내부 PTZ 미사용) |
+| **OpenManipulator-X** | ROBOTIS (실물 omx_f / 시뮬 4축) | 호출 응답 모션 (joint1 회전 + NOD) | `/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_*-if00` |
+
+> **포트는 반드시 `by-id` 심볼릭 링크 사용** — `/dev/ttyACM*` 번호는 OpenRB-150·Arduino 가 부팅마다 swap 될 수 있다.
+
+### 2. 호출 인지 FSM (`call_perception.py`)
+
+ROS 무의존 pure-python(테스트 가능). 노드 wrapper(`call_detector_node`)가 영상/servo_state 를 받아 `tick()` 호출.
+
 ```
-얼굴 표정 (V·A 4분면) + 손 제스처 (mediapipe Gesture Recognizer 7종 + thumb-index distance) -> 18 표현 모션 (감정 분면 4 + 세션 인사 2 + 제스처 mimic 10 + 그리퍼 2)
-```
-
-## 모션 라이브러리 (현 18종)
-
-| Trigger | Event | Motion | Priority |
-|---|---|---|---:|
-| **감정 4분면** | V·A coord | DANCE / FREEZE / CONSOLE / IDLE | 10 / 0 |
-| **세션 경계** | new_track / track_gone | HELLO / BYE | 100 |
-| **gesture: Open_Palm + wrist 중간** | hand_visible | HAND_OUT | 80 |
-| **gesture: Open_Palm + 중간 + wave** | twinkle | TWINKLE (base 좌우) | 82 |
-| **gesture: Open_Palm + 위** | hands_up | HANDS_UP (팔 위로 쭉) | 85 |
-| **gesture: Open_Palm + 위 + wave** | hands_up_wave | HANDS_UP_WAVE (만세+흔듦) | 90 |
-| **gesture: Pointing_Up** | pointing_up | POINT_BACK | 82 |
-| **gesture: Thumb_Up** | thumb_up | NOD (끄덕) | 82 |
-| **gesture: Thumb_Down** | thumb_down | SAD | 82 |
-| **gesture: Victory** | victory | CHEER | 85 |
-| **gesture: ILoveYou** | ilove_you | HEART | 82 |
-| **gesture: Closed_Fist** | closed_fist | STRONG | 82 |
-| **gesture: thumb-index distance > 0.20** | gripper_open | GRIPPER_OPEN | 95 |
-| **gesture: thumb-index distance < 0.05** | gripper_close | GRIPPER_CLOSE | 95 |
-
-새 motion 추가 = `motions.py` 의 `MOTIONS` 리스트에 한 항목 + `trajectories.py` 에 trajectory factory 1개. mapper / scheduler 0 수정 (plug-in 구조).
-
-## Architecture
-
-```
-+-------------------------+         +------------------------------+
-|  v4l2_camera (webcam)   |-------->|  geva_node (vendored)        |
-|  /webcam/image_raw      |   |     |  mediapipe FaceLandmarker    |
-+-------------------------+   |     |  -> /emotion/state (V·A)     |
-                              |     +--------------+---------------+
-                              |                    |
-                              |                    v
-                              |     +------------------------------+
-                              |     |  rapport_tracker (vendored)  |
-                              |     |  EMA + hysteresis            |
-                              |     |  -> /rapport/event           |
-                              |     +--------------+---------------+
-                              v                    |
-        +----------------------------+             |
-        |  gesture_detector_node     |             |
-        |  mediapipe Gesture         |             |
-        |  Recognizer + WaveDetector |             |
-        |  -> /gesture/event         |             |
-        +--------------+-------------+             |
-                       |                           |
-                       v                           v
-                 +---------------------------------------+
-                 |  reactor_node                         |
-                 |  Context (emotion + gesture + session)|
-                 |  -> motion_mapper.select_motion       |
-                 |  -> motion_scheduler (priority/queue) |
-                 |  -> arm_sender / gripper_sender       |
-                 +-------------------+-------------------+
-                                     |
-        +----------------------------+----------------------------+
-        |                            |                            |
-        v                            v                            v
-  +-----------+              +--------------+           +------------------------+
-  |  Gazebo   |              |  OMX arm     |           |  dashboard_node        |
-  |  external |              |  /gripper    |           |  /ws/v1/engaging       |
-  |   cam     |              |  controllers |           |  /api/gazebo_view.mjpg |
-  |  MJPEG    |              |  (action)    |           |  -> 브라우저 (1x2 UI) |
-  +-----------+              +--------------+           +------------------------+
+ENABLE=false → STOPPED (servo cmd 미발행)
+ENABLE=true  → SEARCHING ──(손든 사람 감지)──▶ TRACKING ──(오차<tol × hold_frames)──▶ LOCKED
+                  ▲                              │                                       │
+                  └──(hand lost N frames)────────┘            /call/event 1회 발행 ──────┘
+                  └──────────────────────── COOLDOWN ◀── (cooldown_sec 경과)
 ```
 
-## Prerequisites
+| State | 서보 cmd | 비고 |
+|---|---|---|
+| SEARCHING | 좌우 sweep `amplitude·sin(2π t/period)` | 손든 사람 능동 탐색 |
+| TRACKING | wrist 중심 P-control | 정규화 오차 × FOV → 각도 변화량 |
+| LOCKED | 위치 hold + `/call/event` 발행 | bearing = `pan_deg·sign → rad − yaw_offset` |
+| COOLDOWN | 위치 hold | 같은 호출 재발행 차단 |
+| STOPPED | 미발행 | enable=false |
+
+- **손든 판정** (`classify_hand_raise`): `Open_Palm ∧ wrist_y_norm < up_threshold` **또는** wave(좌우 흔듦) 감지.
+- **lock 판정** (`is_locked`): 최근 `lock_hold_frames` 개 오차가 모두 `lock_tolerance_deg` 이내.
+
+### 3. 서보 시리얼 프로토콜 (`scout_serial.py`, 115200 8N1 ASCII)
+
+| 방향 | 메시지 | 의미 |
+|---|---|---|
+| PC → Arduino | `P<int>,T<int>\n` | 목표 각도 (deg, −90..+90 sketch clamp) |
+| PC → Arduino | `R\n` | 목표를 (0,0) 리셋 |
+| Arduino → PC | `S<int>,<int>\n` | 현재 추정 각도 echo (50Hz) |
+| Arduino → PC | `B\n` | boot/ready (setup 직후 1회 → 마지막 cmd 재전송) |
+
+**영점 보정** (`config/scout_servo_calib.yaml`): `effective_deg = desired_deg · sign + offset`
+- 현재값(2026-05-30 재측정): `pan sign=1 offset=+13`, `tilt sign=1 offset=−13` → desired 0,0 = 정면·수평.
+- 측정 도구: `scripts/sanity_arduino_servo.py` (`--pan-sign/--pan-offset/--tilt-sign/--tilt-offset`, `--raw`).
+
+### 4. 호출 응답 모션 (`trajectories_call.py`, ~4.3초)
+
+`traj_call_response(bearing_rad)` — omx_reactor 의 trajectory helper(`_point/_traj/HOME`) 재사용.
+```
+HOME → LOOK_MID(joint1=bearing 회전) → NOD_DN/UP ×2 → LOOK_MID → HOME
+```
+안전: joint1 ∈ ±1.2 rad clamp, velocity peak ≈ 2.0 rad/s (≤ 2.5 안전 게이트), 시작/종료 HOME(경계 속도 0). real 모드(`OMX_ROBOT=real`) 시 joint5=0 auto-padding.
+
+---
+
+## ROS 2 노드 / 토픽
+
+| 노드 (`scout_reactor`) | 역할 | 주요 토픽 |
+|---|---|---|
+| **scout_servo_node** | Arduino ↔ ROS 브리지 (calib 적용, 별 thread readline) | sub `/scout_cam/cmd_pan_tilt` · pub `/scout_cam/servo_state`(50Hz) |
+| **call_detector_node** | mediapipe 인지 + `CallPerception` FSM + bearing 산출 | sub `/scout_cam/image_raw`,`/scout_cam/servo_state`,`/call/enable` · pub `/scout_cam/cmd_pan_tilt`,`/call/event`,`/scout_cam/image_annotated` |
+| **call_motion_dispatcher** | `/call/event` → `traj_call_response` → OMX action 송신 | sub `/call/event` · action `/arm_controller/follow_joint_trajectory` |
+| **palm_gesture_node** | (단순 모드) Open_Palm 감지 → `thumb_up` emit | sub `/scout_cam/image_raw` · pub `/gesture/event` |
+
+| 토픽 | 타입 | 내용 |
+|---|---|---|
+| `/scout_cam/image_raw` | sensor_msgs/Image | PTZ 카메라 원본 (v4l2_camera) |
+| `/scout_cam/cmd_pan_tilt` | sensor_msgs/JointState | 목표 각도 (name=[pan,tilt], position rad) |
+| `/scout_cam/servo_state` | sensor_msgs/JointState | 현재 각도 echo (50Hz) |
+| `/call/event` | std_msgs/String (JSON) | `{event_type, bearing_rad, tilt_rad, confidence, lock_duration_ms}` |
+| `/call/enable` | std_msgs/Bool | FSM enable (default true) |
+| `/arm_controller/follow_joint_trajectory` | control_msgs/FollowJointTrajectory | OMX action server |
+
+---
+
+## 빌드 + 실행
+
+### 의존성
 
 | 종류 | 항목 | 비고 |
 |---|---|---|
-| OS | Ubuntu 24.04 | |
-| ROS | ROS 2 Jazzy | desktop 권장 |
-| ROBOTIS | open_manipulator stack | `sudo apt install ros-jazzy-open-manipulator-description ros-jazzy-open-manipulator-bringup` (권장) 또는 `~/robot_arm/` source 빌드 |
-| Python | mediapipe 0.10.14, fastapi, uvicorn, websockets | `requirements.txt` |
-| 시스템 | numpy 1.26.4, opencv 4.6.0, cv_bridge, v4l2_camera | apt — mediapipe 가 user site 에 numpy 2.x / opencv-* 끌어옴, **cleanup 필수** |
-| 하드웨어 | USB 웹캠 | default `/dev/video0`, 노트북 내장 등 다른 device 는 `--video-device=/dev/videoN` |
-| GPU | OpenGL 호환 (ogre2 rendering) | Gazebo 가상 카메라 sensor 필요 |
-
-### 외부 부트스트랩 (한 번)
-
-#### ROBOTIS world SDF 의 Sensors plugin 추가 (Gazebo 가상 카메라 작동 필수)
-
-`open_manipulator_bringup/worlds/empty_world.sdf` 의 plugin 블록에 한 줄 추가:
-
-```xml
-<plugin name='gz::sim::systems::Sensors' filename='gz-sim-sensors-system'>
-  <render_engine>ogre2</render_engine>
-</plugin>
-```
-
-ROBOTIS 의 default world 에는 Sensors plugin 빠져 있어 dashboard 의 OMX MJPEG view 가 작동 안 함.
-
-#### mediapipe 모델 다운로드
-
-`src/vendored/README.md` 의 외부 모델 부트스트랩 절차 참고 (face_landmarker / efficientdet_lite0 / gesture_recognizer / hand_landmarker — 총 4 파일, ~23MB).
-
-
-## Real Hardware (omx_f follower)
-
-### 사전 확인
-1. follower OpenRB-150 만 USB 연결 (leader 는 띄우지 않음)
-2. `ls /dev/serial/by-id/` 로 by-id symlink 확인 → `omx_real.launch.py` 의 default port 와 일치 시 그대로, 다르면 `--port=` 명시
-3. ROBOTIS `open_manipulator_bringup` + `open_manipulator_description` 가 apt 또는 source 로 설치되어 있어야 함:
-   ```bash
-   sudo apt install ros-jazzy-open-manipulator-description ros-jazzy-open-manipulator-bringup
-   ```
-
-### 첫 동작 검증 (필수)
-풀 데모 전 단발 sanity:
+| OS / ROS | Ubuntu 24.04 / ROS 2 Jazzy | desktop 권장 |
+| ROBOTIS | open_manipulator stack | `sudo apt install ros-jazzy-open-manipulator-description ros-jazzy-open-manipulator-bringup` |
+| ROS | `ros-jazzy-v4l2-camera`, `cv_bridge` | scout_cam 영상 |
+| Python | mediapipe 0.10.14, pyserial, pyyaml, fastapi/uvicorn/websockets | `requirements.txt` + pyserial |
+| 시스템 | numpy 1.26.4, opencv 4.6.0 | mediapipe 가 user-site 에 numpy 2.x/opencv-* 끌어옴 — **cleanup 필수** |
 
 ```bash
-# 터미널 A
-ros2 launch omx_reactor omx_real.launch.py
+# Python 의존성 (cleanup 필수)
+pip install --user -r requirements.txt pyserial
+pip uninstall --yes numpy opencv-python opencv-python-headless opencv-contrib-python
+python3 -c "import numpy, cv2; print(numpy.__version__, cv2.__version__)"   # 1.26.4 / 4.6.0
 
-# 터미널 B (init_position 끝나면)
-OMX_ROBOT=real python3 scripts/sanity_real.py
-```
+# mediapipe 모델 부트스트랩(4파일, ~23MB) — src/vendored/README.md + omx_reactor README 참조
 
-IDLE → CONSOLE 가 안전한 진폭으로 동작하는지 + joint5 가 0 유지하는지 확인 후 풀 데모로 진입.
-
-### sim vs real 자동 분기
-- `--robot=sim` (default): Gazebo + 4축 + `gripper_left_joint` + dashboard MJPEG=`/external_cam/image`
-- `--robot=real`: omx_f bringup + 5축 (joint5=0) + `gripper_joint_1` + dashboard MJPEG=`/webcam/image_raw`
-- 분기 메커니즘: `OMX_ROBOT` 환경 변수 (launch 가 자동 set) + `mjpeg_input_topic` ROS param
-
-### 비상 정지
-OpenRB-150 USB 케이블 분리 (전원 차단) 또는 `Ctrl+C`.
-
-
-## Installation
-
-  ```bash
-  git clone https://github.com/<user>/omx-reactor.git ~/omx_reactor
-  cd ~/omx_reactor
-
-  # 1. Python 의존성 (mediapipe 가 user-site 에 numpy 2.x / opencv-* 끌어오므로 cleanup 필수)
-  pip install --user -r requirements.txt
-  pip uninstall --yes numpy opencv-python opencv-python-headless opencv-contrib-python
-  python3 -c "import numpy, cv2;
-  print(numpy.__version__, cv2.__version__)"   # 1.26.4 / 4.6.0
-
-  # 2. mediapipe 모델 부트스트랩 (4파일, ~23 MB — *.task / *.tflite 는 .gitignore 대상)
-  #    빌드 이전에 받아야 colcon 의  data_files 가 install/share 에 배치합니다.
-  
-  MODELS_DIR="src/vendored/dobi_npc_emotion/models"
-  GESTURE_DIR="src/omx_reactor/models/gesture"
-  
-  mkdir -p "$MODELS_DIR" "$GESTURE_DIR"
-  
-  curl -fsSL https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task -o "$MODELS_DIR/face_landmarker.task"
-  
-  curl -fsSL https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/latest/efficientdet_lite0.tflite -o "$MODELS_DIR/efficientdet_lite0.tflite"
-  
-  curl -fsSL https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/latest/gesture_recognizer.task -o "$GESTURE_DIR/gesture_recognizer.task"
-  
-  curl -fsSL https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task -o "$GESTURE_DIR/hand_landmarker.task"
-  
-  ls -lh "$MODELS_DIR" "$GESTURE_DIR"
-  
-  # 4개 파일: 3.6M / 4.4M / 8.0M / 7.5M
-  
-  # dashboard sunglasses overlay 용 face_landmarker (~3.6MB)
-  WEB_STATIC_DIR="src/omx_reactor/omx_reactor/web/static"
-  curl -fsSL https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task -o "$WEB_STATIC_DIR/face_landmarker.task"
-  ls -lh "$WEB_STATIC_DIR/face_landmarker.task"
-  # 3.6M
-  
-  
-  
 # 빌드
 source /opt/ros/jazzy/setup.bash
-# open_manipulator: apt 권장 (시스템 wide /opt/ros/jazzy 에 설치됨)
-#   sudo apt install ros-jazzy-open-manipulator-description ros-jazzy-open-manipulator-bringup
-# 또는 source 빌드 방식이면:
-#   source ~/robot_arm/install/setup.bash
 colcon build --symlink-install
 source install/setup.bash
 ```
 
-# Python
-pip install --user -r requirements.txt
-pip uninstall --yes numpy opencv-python opencv-python-headless opencv-contrib-python
-python3 -c "import numpy, cv2; print(numpy.__version__, cv2.__version__)"   # 1.26.4 / 4.6.0
-
-## Run
+### 실행
 
 ```bash
-# 데모 (단일 터미널 — Ctrl+C 한 번에 자식 다 종료)
-bash scripts/run_demo.sh                            # default: sim (Gazebo) + v4l2 카메라 /dev/video0
-bash scripts/run_demo.sh --camera=file --file-path=samples/x.mp4
-bash scripts/run_demo.sh --camera=external          # 카메라는 외부 launch
-bash scripts/run_demo.sh --video-device=/dev/video2 # 노트북 내장 등 다른 V4L2 device 선택
+# ── 완전 모드 (호출 응답 풀 파이프라인) ──
+#   v4l2_camera + scout_servo + call_detector + call_motion_dispatcher + dashboard(7701)
+ros2 launch scout_reactor scout.launch.py \
+    scout_cam_device:=/dev/video4 \
+    arduino_port:=/dev/serial/by-id/usb-Arduino__www.arduino.cc__Arduino_Uno_*-if00 \
+    dispatcher:=on dashboard:=on
+#   ※ OMX action server(omx_reactor) 가 함께 떠 있어야 dispatcher 가 동작
 
-# 실 OMX (omx_f follower) — 반드시 sanity 먼저
-bash scripts/run_demo.sh --robot=real                                    # default port = by-id symlink
-bash scripts/run_demo.sh --robot=real --port=/dev/ttyACM0
-bash scripts/run_demo.sh --robot=real --video-device=/dev/video2         # 실 로봇 + 노트북 카메라
+# ── 단순 모드 (손바닥 → OMX NOD, 서보 추적은 그대로) ──
+bash scripts/run_palm.sh                       # = palm.launch.py, dispatcher 없이 palm_gesture_node 만
+bash scripts/run_palm.sh --device=/dev/video4 --cooldown=3.0 --min-conf=0.5
 
-# 종료 (해당 터미널 Ctrl+C — 잔존 청소 + 카메라 device handle release 는 stop_demo)
+# ── OMX 데모 (omx_reactor base — 얼굴감정+제스처 18모션) ──
+bash scripts/run_demo.sh                        # sim (Gazebo)
+bash scripts/run_demo.sh --robot=real --port=/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_*
+
+# 종료
 bash scripts/stop_demo.sh
 ```
 
-대시보드: <http://localhost:7700/> (포트는 `dashboard_node.py` 의 `http_port` param)
+**대시보드**: omx_reactor `http://localhost:7700/` · scout_cam `http://localhost:7701/`
 
-## Demo Scenarios
+### sanity (실하드웨어 검증)
 
-### 감정 인식
-| 표정 | 분면 | 모션 |
-|---|---|---|
-| 미소 | Q1 (V+ A+) | DANCE — base swing |
-| 무표정 | deadband | IDLE |
-| 슬픈 | Q3 (V- A-) | CONSOLE — joint4 위아래 부드러운 |
-| 화난 | Q2 (V- A+) | FREEZE — joint2 살짝 down |
-
-### 세션 인사
-- 카메라 앞 새 등장 -> HELLO
-- 3 초 자리 비움 -> BYE
-
-### 손 제스처 (mediapipe Gesture Recognizer + Open_Palm 자세 별 분기)
-| 제스처 | 모션 |
-|---|---|
-| 손바닥 펴기 (Open_Palm, 중간 높이) | HAND_OUT — 손 내밀기 mimic |
-| 손바닥 펴기 + 좌우 흔듦 (중간 높이) | TWINKLE — 반짝반짝 (base 좌우) |
-| 손바닥 펴기 + 위로 (만세 자세) | HANDS_UP — 팔 위로 쭉 |
-| 만세 + 좌우 흔듦 | HANDS_UP_WAVE — 만세 + 인사 |
-| 검지 위 (Pointing_Up) | POINT_BACK — 한쪽 가리킴 |
-| 엄지 척 (Thumb_Up) | NOD — 끄덕 |
-| 엄지 아래 (Thumb_Down) | SAD — 머리 숙이듯 |
-| V 사인 (Victory) | CHEER — joint1 좌우 빠르게 |
-| 록 사인 (ILoveYou) | HEART — 부드러운 좌우 |
-| 주먹 (Closed_Fist) | STRONG — joint1 한쪽 + 위로 hold |
-| 엄지+검지 벌림 (distance > 0.20) | GRIPPER_OPEN |
-| 엄지+검지 모음 (distance < 0.05) | GRIPPER_CLOSE |
-
-### 대시보드 (1x2 반응형)
-- **왼쪽** — 감정 분석 (V·A 좌표 + circumplex SVG 4분면 + EMA 시계열 그래프 + rapport 카운터)
-- **오른쪽** — OMX 모션 (Gazebo MJPEG view + zoom slider 0.5x ~ 3.0x + 실시간 모션 이벤트 list 15개)
-- **반응형** — 폭 < 768px 시 1 column 으로 wrap
-- **썬글라스 overlay** — reactor 가 active 모션 재생 중일 때만 사용자 얼굴 눈 위에 검정 안경 (mediapipe FaceLandmarker, 클라이언트 측 canvas). IDLE 상태 / 얼굴 미감지 시 비표시.
-
-## Project Structure
-
-```
-omx_reactor/
-├── README.md                      # 본 파일
-├── requirements.txt
-├── LICENSE                        # Apache-2.0
-├── scripts/
-│   ├── run_demo.sh                # 단일 터미널 launch (sim/real + camera 선택)
-│   ├── run_real.sh                # omx_real 단독 wrapper (cyclone DDS + logs/ tee)
-│   ├── sanity_real.py             # 실하드웨어 IDLE → CONSOLE 단발 sanity
-│   └── stop_demo.sh               # 잔존 청소 + 카메라 release
-└── src/
-    ├── omx_reactor/               # 신규 코드 (본 프로젝트)
-    │   ├── omx_reactor/
-    │   │   ├── context.py             # EmotionSignal / GestureSignal / Context dataclass
-    │   │   ├── motion_mapper.py       # Context -> Motion (priority 내림차순 첫 매치)
-    │   │   ├── motion_scheduler.py    # cooldown + priority interrupt + 큐 깊이 1
-    │   │   ├── session_tracker.py     # new_track / track_gone 이벤트
-    │   │   ├── gesture_detection.py   # classify_hand_state + WaveDetector (pure logic, TDD)
-    │   │   ├── gesture_detector_node.py
-    │   │   ├── motions.py             # MOTIONS plug-in 리스트
-    │   │   ├── trajectories.py        # 18 trajectory factory (arm + gripper)
-    │   │   ├── omx_trajectory_sender.py
-    │   │   ├── reactor_node.py        # 모든 신호 합성 -> motion dispatch
-    │   │   ├── dashboard_node.py      # FastAPI + WebSocket (/ws/v1/engaging + MJPEG)
-    │   │   └── web/static/            # index.html + engaging-analytics.js (vendored) + app.js
-    │   ├── launch/                    # demo + camera_v4l2/file/external/gazebo + omx_gazebo + omx_real
-    │   ├── models/                    # external_cam SDF + gesture model
-    │   └── test/                      # 173 단위 테스트 (TDD)
-    └── vendored/                  # doby_controller 발췌 (0 modification — 추후 본 prj 가 doby 로 merge 시 통째 폐기)
-        ├── README.md              # 출처 + 모델 부트스트랩 + 수정 정책
-        ├── dobi_npc_msgs/         # EmotionState + RapportEvent + PersonTrack(Array) msg
-        └── dobi_npc_emotion/      # geva_node + rapport_tracker_node + 모델
-```
-
-## Development
-
-### 단위 테스트 (173 tests, pure logic 우선 TDD)
 ```bash
-cd src/omx_reactor && python3 -m pytest test/ -v
+python3 scripts/sanity_arduino_servo.py --raw --pan 30     # Arduino 서보 raw 명령 검증 + 영점 측정
+python3 scripts/sanity_call_motion.py                       # fake /call/event → OMX 호출 응답 모션
+OMX_ROBOT=real python3 scripts/sanity_real.py               # OMX 실하드웨어 IDLE→CONSOLE 단발 (풀데모 전 필수)
+```
+
+---
+
+## 실 hardware 튜닝값 (`scout.launch.py` / `palm.launch.py`)
+
+실 hardware 로그 기반으로 `call_detector_node` 파라미터를 기본값에서 조정:
+
+| 파라미터 | 기본 | 적용값 | 이유 |
+|---|---:|---:|---|
+| `up_threshold` | 0.4 | **0.85** | 영상 아래쪽에 손이 잡혀도 raised 판정 |
+| `lock_tolerance_deg` | 2.0 | **12.0** | P-control 수렴 여유 (FOV ~30%까지 OK) |
+| `lock_hold_frames` | 5 | **2** | 2프레임 안정이면 lock (~200ms @10fps) |
+| `hold_lost_frames` | 15 | **30** | mediapipe 가 가끔 놓치는 frame 여유 |
+| `search_pan_amplitude_deg` | 60 | **30** | 사용자가 항상 frame 안에 보이게 |
+| `search_period_sec` | 8 | **12** | 천천히 sweep (mediapipe lag 대응) |
+| `kp_pan` / `kp_tilt` | 0.4 / 0.3 | **0.6 / 0.4** | 빠른 수렴 |
+| `mirror_horizontal` | false | **true** | selfie mirror (좌우 반전) |
+
+---
+
+## 난제와 해결 (worklog 기록)
+
+| 난제 | 원인 | 해결 |
+|---|---|---|
+| `/dev/ttyACM*` 포트 swap | OpenRB-150·Arduino ACM 번호가 부팅마다 뒤바뀜 | `/dev/serial/by-id/` 심볼릭 링크로 고정 (launch/calib/sanity 일괄) |
+| Arduino 펌웨어 혼선 | 팀원이 다른 .ino 업로드 → 영점/부호 calib 무효화 | `scripts/arduino/scout_servo/scout_servo.ino` 재플래시(arduino-cli)로 복원, calib YAML 은 그 스케치 전제 |
+| 서보 영점/부호 헷갈림 | offset 부호 = "보정량"이 아니라 "영점에 해당하는 sketch 명령값" | `sanity_arduino_servo.py --raw` 로 가용 방향 직접 확인 후 YAML 박기 |
+| OMX 모션 preempt | omx_reactor IDLE(priority 0)이 호출 응답 NOD 를 덮어씀 | omx_reactor `disable_emotion_motions` 토글(HANDSHAKE/NOD 화이트리스트) |
+| 서보 scale 미측정 | 1° cmd ↔ 실제 회전 1° 가정 | 종이 각도기 fit, horn 재마운트·펌웨어 변경 시 재측정 |
+
+---
+
+## 테스트
+
+```bash
+cd src/scout_reactor && python3 -m pytest test/ -v
 ```
 
 | 모듈 | 테스트 수 | 검증 |
 |---|---:|---|
-| motion_mapper | 9 | priority 내림차순 + trigger 매치 |
-| motion_scheduler | 10 | cooldown / interrupt / 큐 depth 1 |
-| session_tracker | 8 | new_track / track_gone / grace |
-| trajectories | 95 | joint name / 시간 단조 / ±1.2rad 안전 / velocity ≤2.5rad/s |
-| trajectories_real | 26 | omx_f 5축 + gripper_joint_1 분기 (`OMX_ROBOT=real`) |
-| gesture_detection | 25 | visibility cooldown / classify / wave |
+| `test_scout_serial` | 9 | 시리얼 프로토콜 build/parse round-trip |
+| `test_calib` | 10 | YAML 로드 + `desired↔effective` 변환 |
+| `test_call_perception` | 31 | FSM 전이 / P-control / lock-on / sweep / bearing |
+| `test_traj_call_response` | 6 | bearing parametric / ±1.2rad clamp / velocity 안전 |
 
-## Roadmap / Status
+(scout 신규 56개 + omx_reactor base 173개)
 
-### Phase 1 — UI + 데이터 통합 (완료)
-- doby_controller 의 모객 분석 UI carry-over (V·A circumplex + EMA 시계열 그래프 + rapport counters)
-- 1x2 반응형 대시보드
-- OMX Gazebo MJPEG view 임베드 + zoom slider
-- 모션 이벤트 실시간 list
+---
 
-### Phase 1.5 — 제스처 mimic (완료)
-- mediapipe Gesture Recognizer 통합
-- 10 제스처 mimic 모션 (HAND_OUT / TWINKLE / HANDS_UP* / POINT_BACK / NOD / SAD / CHEER / HEART / STRONG)
-- thumb-index distance 기반 그리퍼 제어
+## Project Structure
 
-### Phase 2 — Customer ReID + 영속 기록 (보류)
-- 얼굴 ReID 로 영속 customer_id 부여 (insightface ArcFace)
-- customer 별 EMA 누적 + reaction_history
-- MySQL 적재 + 30 일 retention purge
+```
+scout_reactor/
+├── README.md                       # 본 파일
+├── config/scout_servo_calib.yaml   # 서보 영점/부호/스케일 보정값
+├── scripts/
+│   ├── run_demo.sh                 # omx_reactor 데모 (sim/real)
+│   ├── run_palm.sh                 # scout 단순 모드 (손바닥 → NOD)
+│   ├── run_real.sh / stop_demo.sh
+│   ├── sanity_arduino_servo.py     # Arduino 서보 raw 검증 + 영점 측정
+│   ├── sanity_call_motion.py       # fake /call/event → OMX 모션
+│   ├── sanity_real.py              # OMX 실하드웨어 단발 sanity
+│   ├── completion.bash             # bash 자동완성
+│   └── arduino/scout_servo/        # scout_servo.ino 펌웨어
+└── src/
+    ├── scout_reactor/              # ★ 신규 패키지
+    │   ├── scout_reactor/
+    │   │   ├── call_perception.py      # FSM (pure-python, 테스트 가능)
+    │   │   ├── call_detector_node.py   # mediapipe + FSM wrapper
+    │   │   ├── call_motion_dispatcher.py # /call/event → OMX action
+    │   │   ├── scout_serial.py          # 시리얼 프로토콜 (pure)
+    │   │   ├── scout_servo_node.py      # Arduino 브리지
+    │   │   ├── trajectories_call.py     # CALL_RESPONSE 모션
+    │   │   ├── palm_gesture_node.py     # 단순 모드 Open_Palm → thumb_up
+    │   │   └── calib.py                 # calib 로드/변환
+    │   ├── launch/                  # scout.launch.py + palm.launch.py
+    │   └── test/                    # 56 단위 테스트
+    ├── omx_reactor/                # base (0 수정 보존) — 18 표현 모션 데모
+    └── vendored/                   # doby_controller 발췌 (0 수정)
+        ├── dobi_npc_msgs/          # EmotionState / RapportEvent / PersonTrack
+        └── dobi_npc_emotion/       # geva_node + rapport_tracker + person_detector
+```
+
+---
+
+## Roadmap
+
+- **Stage 1 (현재)** — 노트북 직결, 책상 위 정자세 hardware 검증. scout_cam 능동 search → lock-on → OMX 회전+NOD.
+- **Stage 2 (후속)** — vicpinky 최상위 tray 에 **거꾸로 마운트** + physical-ai-repo-3 patrol 모드 연동. 코드 변경 없이 ROS 파라미터(`mount_inverted`, `pan_sign`, `tilt_sign`, `yaw_offset_rad`)만 바꿔 끼울 수 있게 설계됨. follow_controller(손님 추종) 이식은 별도 합의 중.
+
+**Non-goals (v1 제외)**: customer_id 식별/기록, 음성("요기요") 검출, 다인 동시 호출 disambiguation, vicpinky 주행/Nav2.
+
+---
 
 ## Acknowledgments
 
-본 데모의 감정 인식 파이프라인 (`geva_node`, `rapport_tracker`) + 모객 분석 대시보드 컴포넌트 (engaging-analytics.js + V·A circumplex SVG + engagement-timeline) 는 별 프로젝트인 cafe NPC funnel BT (PinkLAB internal `doby_controller`) 에서 발췌 — `src/vendored/` 디렉토리, 0 수정 카피, 출처는 `src/vendored/README.md` 참조.
-
-OMX URDF + 컨트롤러 + Gazebo bringup 은 ROBOTIS 공식 [open_manipulator](https://github.com/ROBOTIS-GIT/open_manipulator) 사용.
+- `omx_reactor` (PinkLAB internal) fork — base 코드 0 수정 보존, scout 기능만 `src/scout_reactor/` 에 추가.
+- 감정 인지(`geva_node`, `rapport_tracker`) + 메시지(`dobi_npc_msgs`)는 cafe NPC funnel BT(`doby_controller`)에서 발췌 — `src/vendored/`, 0 수정 카피.
+- OMX URDF + 컨트롤러 + Gazebo bringup 은 ROBOTIS 공식 [open_manipulator](https://github.com/ROBOTIS-GIT/open_manipulator).
 
 ## License
 

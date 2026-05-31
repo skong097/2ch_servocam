@@ -1,0 +1,45 @@
+# scout_servo calibration — pan-tilt 서보 영점/부호/스케일 보정값
+#
+# 적용 식 (host 측, scout_servo_node 가 cmd 보내기 직전):
+#   effective_cmd_deg = desired_deg * sign + offset
+#   sketch 송신: P<effective_pan>,T<effective_tilt>
+#
+# 부호 해석 주의 — "보정량" 이 아니라 "영점에 해당하는 sketch 명령값":
+#   - sketch P0 가 사용자 시점에서 +10° 어긋났다면 offset = +10 (sketch P+10 위치가 영점)
+#   - "어긋난 만큼 반대로 -10°" 라는 직관과 부호가 반대일 수 있음 — 가용 방향 raw 검증 권장
+#
+# 측정 절차:
+#   - scripts/sanity_arduino_servo.py --pan-sign --pan-offset --tilt-sign --tilt-offset
+#     옵션으로 영점/부호 시험 → 정상 동작 시 그 값을 본 파일에 박음
+#   - scale (1° cmd → 실제 회전 1°) 은 추후 종이 각도기 측정으로 보정
+#
+# Stage 1 (책상 직결, 카메라 정자세) 측정. Stage 2 (vicpinky tray 거꾸로 마운트)
+# 시 새로 측정 필요.
+
+pan:
+  sign: 1          # P+40 → 사용자 기준 오른쪽 (직관 일치). 2026-05-30 재측정
+  offset: 13       # 거치대 틀어짐 영점 보정 (desired 0 → eff P+13 = 정면). 2026-05-30 실관측 미세조정
+  scale: 1.0       # 미측정
+
+tilt:
+  sign: 1          # T+30 → 위로 들림 (직관 일치). 2026-05-30 재측정
+  offset: -13      # 거치대 틀어짐 영점 보정 (desired 0 → eff T-13 = 수평 정면). 2026-05-30 실관측 미세조정
+  scale: 1.0       # 미측정
+
+# 메타데이터
+meta:
+  measured_at: '2026-05-30'
+  hardware:
+    arduino_port: /dev/serial/by-id/usb-Arduino__www.arduino.cc__Arduino_Uno_12724551266420810881-if00
+    sketch: scripts/arduino/scout_servo/scout_servo.ino
+    pan_pin: 9
+    tilt_pin: 10
+  mount: 'desktop direct (Stage 1)'
+  notes: |
+    - 2026-05-30 재측정: 팀원이 보드 펌웨어를 바꿔놓아 scout_servo.ino 재플래시로
+      복원(arduino-cli upload) 후 영점/부호 재확정. 복원 펌웨어에선 sketch 0,0 =
+      정면 정중앙·수평, pan/tilt 모두 ±방향 가용(±90 clamp). 이전(05-27) 의
+      tilt 한쪽 쏠림(offset -90)·pan offset +15·tilt sign -1 은 팀원 펌웨어/옛
+      마운트 기준이라 전부 무효 → 현재 전 보정 항등(sign +1, offset 0).
+    - 검증: desired pan+30 → 오른쪽, tilt+30 → 위, desired 0,0 → 정면. 양축 직관 일치.
+    - scale 미측정(1° cmd→실제 1° 가정). horn 재마운트나 펌웨어 재변경 시 재측정 필요.

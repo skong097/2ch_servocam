@@ -30,6 +30,11 @@ from omx_reactor.trajectories import (
     traj_gripper_open, traj_gripper_close,
 )
 
+# reactor 의 disable_emotion_motions=True 일 때 통과시킬 motion id 화이트리스트.
+# 이 외 모든 motion (감정 quadrant, HELLO/BYE 세션, 그 외 gesture, gripper, IDLE) 비활성.
+# IDLE 도 제외 — IDLE 이 매 tick dispatch 되면 진행 중 gesture motion 을 preempt 함.
+ALLOWED_WHEN_EMOTION_DISABLED: frozenset[str] = frozenset({'HANDSHAKE', 'NOD'})
+
 MOTIONS: list[Motion] = [
     # 감정 4분면 (priority 10)
     Motion('DANCE',
